@@ -28,12 +28,24 @@ export interface DeviceOverride {
    */
   readonly coalescePositionCommandsMs?: number;
   /**
+   * The same wait for a position short of fully open or fully closed, when it should be longer.
+   * Only a slider asks for those, and it may pause between samples for longer than a tap on the
+   * tile should have to wait.
+   */
+  readonly coalescePartialPositionCommandsMs?: number;
+  /**
    * The least time between the end of one position write and the start of the next. The device
    * mishandles a command that arrives right behind another (ignoring it, stopping short or
    * pausing), so a later request is held for the rest of this time and the newest one wins. A
    * stop is never held.
    */
   readonly minPositionCommandGapMs?: number;
+  /**
+   * The device abandons its movement when it is given a new position before it has arrived, and
+   * can then refuse to move again. A move requested while it travels is held until it stops, and
+   * the newest one wins. A stop is never held.
+   */
+  readonly holdPositionCommandsWhileMoving?: true;
 }
 
 export const DEVICE_OVERRIDES: readonly DeviceOverride[] = [
@@ -44,11 +56,14 @@ export const DEVICE_OVERRIDES: readonly DeviceOverride[] = [
     label: 'Springs Window Fashions RSZ1 (Somfy Motorized Shade)',
     multilevelSwitchDrivesCovering: true,
     /**
-     * Observed slider bursts from this shade arrive 250-420 ms apart, so 600 ms collapses a drag
-     * into one command while leaving a deliberate second request a few seconds later intact.
+     * Slider samples have been seen from 250 ms to 1.7 s apart, so a partial position
+     * waits two seconds for the drag to finish. Fully open and fully closed wait only 600 ms,
+     * because tapping the tile asks for those too.
      */
     coalescePositionCommandsMs: 600,
+    coalescePartialPositionCommandsMs: 2000,
     minPositionCommandGapMs: 1500,
+    holdPositionCommandsWhileMoving: true,
   },
 ];
 

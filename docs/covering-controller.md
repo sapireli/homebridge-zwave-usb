@@ -10,7 +10,7 @@ counts as carried out. Read this before the code.
 | Controller | `src/zwave/coveringController.ts` | A pure reducer: `reduce(config, state, event)` returns `{ state, effects }`. It never reads a clock, timer, node or HomeKit; everything it needs, including the time, is in the event. A sequence of events replays identically. |
 | Adapter | `src/features/WindowCoveringFeature.ts` | Turns HomeKit writes and driver reports into events, performs the effects (writes, polls, timers), settles HomeKit's promises, and publishes the controller's projection. |
 | Helpers | `src/zwave/coveringTravel.ts` | Finding the position and stop value ids a device defines, and reading a position from the driver's cache. |
-| Settings | `src/devices/deviceOverrides.ts` | Per-device `coalescePositionCommandsMs` and `minPositionCommandGapMs`. |
+| Settings | `src/devices/deviceOverrides.ts` | Per-device settings, listed under [Device settings](#device-settings). |
 
 ## What is known: `reported`
 
@@ -32,7 +32,7 @@ Commands are kept apart from what is known, and each timer or poll has exactly o
 | Owner | Id | Holds |
 |---|---|---|
 | Transport | `inFlight.id` | the one write on the wire |
-| Debounce and gap | `pending.dispatch.token` (only while `waiting`) | a move held for the debounce window or the minimum gap |
+| Debounce and gap | `pending.dispatch.token` (only while `waiting`) | a move held for the debounce window or the minimum gap. A move held for a traveling covering is `ready` and needs no timer |
 | Reconcile | `active.token` | an accepted command being followed, its timer and its polls |
 | Startup check | `probe.token` | the poll that verifies a provisional position |
 
@@ -42,12 +42,15 @@ late result is ignored without any cancellation logic.
 
 ## Events and effects
 
-Events: `Init`, `HomeKitMove`, `HomeKitStop`, `DispatchTick`, `WriteSettled`, `ValueReport`, `PollSettled`, `ReconcileTick`,
-`Teardown`. Effects: `Write`, `Poll`, `ArmReconcileTimer`, `ArmDispatchTimer`, `SettleRequest`, `Log`. There is no effect for
+Events: `Init`, `HomeKitMove`, `HomeKitStop`, `DispatchTick`, `WriteSettled`, `ValueReport`, `MotionReport`, `PollSettled`,
+`ReconcileTick`, `Teardown`. Effects: `Write`, `Poll`, `ArmReconcileTimer`, `ArmDispatchTimer`, `SettleRequest`, `Log`. There is no effect for
 publishing and none for canceling a timer.
 
-Every request HomeKit makes is settled exactly once (`accepted`, `superseded` by a newer one, or `refused`). A refused
-write leaves the command that was already being followed untouched.
+Every request HomeKit makes is settled exactly once (`accepted`, `superseded` by a newer one, `held`, or `refused`). `held`
+answers HomeKit before the write, for a move that waits longer than HomeKit should: a partial position with its own debounce,
+or a move held for a traveling covering. If that write is then refused, HomeKit sees the target go back and the log says why.
+
+A refused write leaves the command that was already being followed untouched.
 
 ## Echoes
 
@@ -78,6 +81,19 @@ A poll at the same position keeps the time the covering arrived there; a poll an
 of a different position also disturbs it: a trusted report restarts the clock at the reported position, an echo clears it
 until the next poll. Two matching readings are not evidence that a covering stopped: a covering can pause mid-travel.
 
+## Moves held while the covering travels
+
+With `holdPositionCommandsWhileMoving`, a move is not written while an accepted command is still being followed, unless the
+device has said its movement is over. The newest move wins, a stop is never held, and HomeKit is shown the held target.
+
+The device says so with the `duration` it reports next to its position: zero seconds is at rest, anything else is moving
+(`MotionReport`). A claim to be at rest in the first two seconds after a command is ignored, because it may describe the time
+before the motor started. A held move goes out once the device reports rest and `minPositionCommandGapMs` has passed since.
+
+Being within a percent of the target is not being at rest, so for these devices `achieved` also takes that report, or an
+unchanged position for `STALL_WINDOW_MS`. A device that never reports a duration therefore still releases a held move: when it
+has stood still for the stall window, or when following ends `unconfirmed`.
+
 ## What HomeKit is shown
 
 A pure function of state, evaluated in order:
@@ -103,12 +119,21 @@ answered poll makes `reported` verified and ends the probe.
 | Setting | Meaning | Springs RSZ1 |
 |---|---|---|
 | `coalescePositionCommandsMs` | a move waits this long for a newer one to replace it | 600 |
+| `coalescePartialPositionCommandsMs` | the same for a move to neither 0 nor 100, when longer; HomeKit is answered at once | 2000 |
 | `minPositionCommandGapMs` | least time between the end of one write and the start of the next move; newest wins; a stop is never held | 1500 |
+| `holdPositionCommandsWhileMoving` | a move waits until the covering has stopped; newest wins; a stop is never held | yes |
 
 Two RSZ1 shades were seen to ignore, stop short of or pause on a command that arrived right behind another. A slider drag
-reaches the plugin as a series of writes whose spacing depends on the HomeKit client (a few hundred milliseconds to about a
-second were seen), so the debounce window collapses the fast ones and the gap spaces out the rest. Devices without these
-settings get neither (both default to zero).
+reaches the plugin as a series of writes whose spacing depends on the HomeKit client (a few hundred milliseconds to 1.7
+seconds were seen), so the debounce window collapses them.
+
+A slow drag showed that spacing the rest out is not enough. The shade was sent 5% and, two seconds later while it was still
+moving, 100%. It took the new target, stopped by itself at 11%, and then ignored commands to open until it had been closed.
+Hence the longer wait for a partial position, which only a slider asks for, and the hold for whatever still arrives while the
+shade travels. In the same log the second sample reached the plugin only after the first had been answered, which is why a
+partial position is answered at once: otherwise the wait would delay the sample it is waiting for.
+
+Devices without these settings get none of this.
 
 ## Adapter guarantees
 
@@ -133,7 +158,7 @@ settings get neither (both default to zero).
 | `RECONCILE_CEILING_MS` | 600000 | the longest any command is followed, however much progress it makes |
 | `PROBE_WINDOW_MS`, `PROBE_RETRY_MS` | 30000, 5000 | initial values |
 | poll timeout (adapter) | 10000 | the controller only re-arms from a settled poll |
-| RSZ1 debounce, gap | 600, 1500 | see above |
+| RSZ1 debounce, partial debounce, gap | 600, 2000, 1500 | see above; 2000 is chosen from one logged drag, whose samples were at most 1.7 s apart |
 
 ## Invariants the tests assert
 
@@ -152,7 +177,7 @@ duplicates and results for writes no longer in flight mixed in, and check after 
 9. the projection is a pure function of state, checked against an independently written one;
 10. an outcome is recorded only when the command is cleared;
 11. a refused write never changes the command being followed;
-12. a ready pending move never waits while the transport is free;
+12. a ready pending move never waits while the transport is free, unless it is held for a traveling covering;
 13. one reconcile timer per token;
 14. nothing is published from unknown, and no verdict reads a provisional position;
 15. no probe while a position is verified;
@@ -162,7 +187,9 @@ duplicates and results for writes no longer in flight mixed in, and check after 
 19. a move is judged not achieved, or a stop achieved, only after every position seen since the command was accepted stayed
     the same for the stall window;
 20. a followed command's deadline never moves earlier or past the ceiling, a stop's never moves, and a move's moves out only for
-    an observation closer to its target than the starting position and every earlier observation (tracked independently).
+    an observation closer to its target than the starting position and every earlier observation (tracked independently);
+21. where moves are held, none is written while the covering travels, and only a device report at least two seconds after the
+    command makes a command that is still followed count as over.
 
 A focused exhaustive test covers invariant 19 across interleavings of poll cycles, device reports and echoes.
 
@@ -192,4 +219,6 @@ are time-sensitive under load). Every mutation should be reported as CAUGHT.
   mid-travel, the shade stopped at 76%, subsequent polls remained at 76%, and the move was reported as not carried out rather
   than as reaching its target. Apple Home does not expose a Hold Position control, so this path has not been initiated through
   the Home app itself. (The shade's own remote can stop it, but that does not go through the plugin.)
+- A move is held only behind a command the plugin sent and is still following. One that arrives while the shade is moving
+  because of its own button or remote, or just after a restart, is written at once.
 - A covering that is still moving at the 60 second limit, or that never answers, ends `unconfirmed`; the plugin does not guess.

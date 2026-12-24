@@ -5,6 +5,7 @@ import {
   Event,
   PROBE_WINDOW_MS,
   RECONCILE_CEILING_MS,
+  RECONCILE_INTERVAL_MS,
   RECONCILE_MAX_MS,
   STALL_WINDOW_MS,
   initialState,
@@ -16,6 +17,7 @@ import {
 const NO_DEBOUNCE: CoveringConfig = { debounceMs: 0 };
 const DEBOUNCE: CoveringConfig = { debounceMs: 300 };
 const GAP: CoveringConfig = { debounceMs: 300, minGapMs: 1500 };
+const HOLD: CoveringConfig = { debounceMs: 0, holdWhileMoving: true };
 
 /** Replays events, deep-freezing every state first so a transition that mutates its input throws. */
 function freeze<T>(value: T): T {
@@ -97,6 +99,10 @@ class Harness {
 
   answerPoll(token: number, position: number): Effect[] {
     return this.send({ t: 'PollSettled', token, outcome: 'answered', position, now: this.now });
+  }
+
+  motion(resting: boolean): Effect[] {
+    return this.send({ t: 'MotionReport', resting, now: this.now });
   }
 
   tick(token: number): Effect[] {
@@ -512,6 +518,178 @@ describe('minimum gap between moves', () => {
     expect(h.effects).toEqual([
       { t: 'ArmDispatchTimer', dispatchToken: expect.any(Number), delayMs: 300 },
     ]);
+  });
+});
+
+describe('partial positions', () => {
+  const PARTIAL: CoveringConfig = { debounceMs: 600, partialDebounceMs: 2000 };
+
+  it.each([1, 50, 99])('answers a move to %i%% at once and waits the longer time', (target) => {
+    const h = new Harness(PARTIAL).init().verified(0);
+
+    const requestId = h.move(target);
+
+    expect(h.effects).toEqual([
+      { t: 'SettleRequest', requestId, outcome: 'held' },
+      { t: 'ArmDispatchTimer', dispatchToken: expect.any(Number), delayMs: 2000 },
+    ]);
+  });
+
+  it.each([0, 100])('waits only the usual time for %i%%, unanswered until written', (target) => {
+    const h = new Harness(PARTIAL).init().verified(50);
+
+    h.move(target);
+
+    expect(h.effects).toEqual([
+      { t: 'ArmDispatchTimer', dispatchToken: expect.any(Number), delayMs: 600 },
+    ]);
+  });
+
+  it('never answers a request twice, whatever becomes of its move', () => {
+    const h = new Harness(PARTIAL).init().verified(0);
+    h.move(40);
+    h.move(100);
+    expect(settlements(h.effects)).toEqual([]);
+
+    h.move(40);
+    const token = (h.state.pending as { dispatch: { token: number } }).dispatch.token;
+    h.at(2_000).send({ t: 'DispatchTick', dispatchToken: token, now: h.now });
+    expect(settlements(h.settleWrite('refused'))).toEqual([]);
+
+    h.move(40);
+    h.send({ t: 'Teardown' });
+    expect(settlements(h.effects)).toEqual([]);
+  });
+});
+
+describe('holding a move while the covering travels', () => {
+  /** A covering following an accepted move from 0. */
+  function traveling(target = 50, config = HOLD): Harness {
+    const h = new Harness(config).init().verified(0);
+    h.move(target);
+    h.settleWrite('unsupervised');
+
+    return h;
+  }
+
+  it('answers and keeps the newest move instead of writing it', () => {
+    const h = traveling();
+
+    const first = h.at(500).move(100);
+    expect(h.effects).toEqual([
+      expect.objectContaining({ t: 'Log' }),
+      { t: 'SettleRequest', requestId: first, outcome: 'held' },
+    ]);
+    h.at(500).move(20);
+
+    expect(h.state.inFlight).toBeUndefined();
+    expect(h.state.pending).toMatchObject({ intent: { target: 20 } });
+    expect(project(h.state)).toMatchObject({ target: 20 });
+  });
+
+  it('writes the held move when the device says it has stopped', () => {
+    const h = traveling();
+    h.move(100);
+
+    h.at(RECONCILE_INTERVAL_MS);
+
+    expect(h.motion(true)).toEqual([expect.objectContaining({ t: 'Write' })]);
+    expect(h.state.inFlight).toMatchObject({ target: 100 });
+  });
+
+  it('counts the minimum gap from when the device stopped', () => {
+    const h = traveling(50, { ...HOLD, minGapMs: 1500 });
+    h.at(1_600).move(100);
+    h.at(5_000).motion(true);
+
+    expect(h.effects).toEqual([
+      { t: 'ArmDispatchTimer', dispatchToken: expect.any(Number), delayMs: 1500 },
+    ]);
+  });
+
+  it('does not believe a claim to be at rest from before the motor could have started', () => {
+    const h = traveling();
+    h.move(100);
+
+    h.at(RECONCILE_INTERVAL_MS - 1);
+
+    expect(h.motion(true)).toEqual([]);
+    expect(h.state.inFlight).toBeUndefined();
+  });
+
+  it('holds again when the device reports moving after all', () => {
+    const h = traveling();
+    h.at(RECONCILE_INTERVAL_MS).motion(true);
+    h.motion(false);
+
+    h.move(100);
+
+    expect(h.state.inFlight).toBeUndefined();
+  });
+
+  it('does not take being near the target for having stopped', () => {
+    const h = traveling();
+    h.move(100);
+    const token = h.state.active!.token;
+
+    h.at(2_000).answerPoll(token, 49);
+    expect(h.state.active).toBeDefined();
+    expect(h.state.inFlight).toBeUndefined();
+
+    h.at(1_000).motion(true);
+    expect(h.state.inFlight).toMatchObject({ target: 100 });
+  });
+
+  it.each([
+    ['near its target', 50, 'achieved'],
+    ['short of it', 11, 'not-achieved'],
+  ])('writes once a covering that never says so has stood still %s', (_name, at, outcome) => {
+    const h = traveling();
+    h.move(100);
+    const token = h.state.active!.token;
+
+    h.at(2_000).answerPoll(token, at);
+    h.at(STALL_WINDOW_MS - 1).answerPoll(token, at);
+    expect(h.state.inFlight).toBeUndefined();
+    h.at(1).answerPoll(token, at);
+
+    expect(h.state.lastOutcome).toBe(outcome);
+    expect(h.state.inFlight).toMatchObject({ target: 100 });
+  });
+
+  it('writes when following gives up on a covering that never answers', () => {
+    const h = traveling();
+    h.move(100);
+
+    h.at(RECONCILE_MAX_MS).tick(h.state.active!.token);
+
+    expect(h.state.lastOutcome).toBe('unconfirmed');
+    expect(h.state.inFlight).toMatchObject({ target: 100 });
+  });
+
+  it('never holds a stop, but holds a move behind one', () => {
+    const h = traveling();
+    h.move(100);
+    h.stop();
+    expect(h.state.inFlight).toMatchObject({ kind: 'stop' });
+    h.settleWrite('unsupervised');
+
+    h.move(30);
+    expect(h.state.inFlight).toBeUndefined();
+    h.at(RECONCILE_INTERVAL_MS).motion(true);
+
+    expect(h.state.inFlight).toMatchObject({ kind: 'move', target: 30 });
+  });
+
+  it('changes nothing for a covering that does not ask for it', () => {
+    const h = traveling(50, NO_DEBOUNCE);
+    const before = h.state;
+    h.at(RECONCILE_INTERVAL_MS).motion(true);
+    expect(h.state).toBe(before);
+
+    h.move(100);
+
+    expect(h.state.inFlight).toMatchObject({ target: 100 });
   });
 });
 
@@ -1207,6 +1385,8 @@ const ABSTRACT = [
   'reportEcho',
   'reportDriver',
   'reportTarget',
+  'reportResting',
+  'reportMoving',
   'pollNear',
   'pollFar',
   'pollProbe',
@@ -1362,6 +1542,9 @@ function resolve(kind: Abstract, state: CoveringState, model: Model): Event | un
       return { t: 'ValueReport', property: 'currentValue', value: 45, source: 'driver', now };
     case 'reportTarget':
       return { t: 'ValueReport', property: 'targetValue', value: 50, now };
+    case 'reportResting':
+    case 'reportMoving':
+      return { t: 'MotionReport', resting: kind === 'reportResting', now };
     case 'pollNear':
     case 'pollFar': {
       const token = outstandingPoll(model, state) ?? staleToken(model, state);
@@ -1534,9 +1717,9 @@ function expectInvariants(
     model.settled.add(effect.requestId);
   }
   const owed = new Set(
-    [state.pending?.intent.requestId, state.inFlight?.requestId].filter(
-      (id): id is number => id !== undefined,
-    ),
+    [state.pending?.intent, state.inFlight]
+      .filter((c) => c && !(c.kind === 'move' && c.acknowledged))
+      .map((c) => c!.requestId),
   );
   if (owed.size !== model.outstanding.size || [...owed].some((id) => !model.outstanding.has(id))) {
     fail(`outstanding requests ${[...model.outstanding]} differ from those held ${[...owed]}`);
@@ -1561,7 +1744,10 @@ function expectInvariants(
       const viaSupervision =
         event.t === 'WriteSettled' &&
         state.reported.via === 'supervision' &&
-        effects.some((e) => e.t === 'SettleRequest' && e.outcome === 'accepted');
+        event.result.kind === 'accepted' &&
+        event.result.confirmation === 'supervised' &&
+        before.inFlight?.id === event.intentId &&
+        before.inFlight.kind === 'move';
       const viaDevice =
         event.t === 'ValueReport' &&
         event.property === 'currentValue' &&
@@ -1620,8 +1806,9 @@ function expectInvariants(
     model.lastObserved = undefined;
     model.lastDifferentAt = undefined;
   }
+  // An answer to a poll nobody is waiting for is discarded, so it is not a position that was seen.
   const observed =
-    event.t === 'PollSettled' && event.outcome === 'answered'
+    event.t === 'PollSettled' && event.outcome === 'answered' && !isStaleByDesign(event, before)
       ? event.position
       : event.t === 'ValueReport' &&
           event.property === 'currentValue' &&
@@ -1721,9 +1908,31 @@ function expectInvariants(
     fail('a refused write changed the active command');
   }
 
-  // 12. A ready pending intent never waits while the transport is free.
-  if (state.pending?.dispatch.kind === 'ready' && !state.inFlight) {
+  // 12. A ready pending intent never waits while the transport is free, unless it is a move held
+  // for a covering that is still being followed and has not come to rest.
+  const traveling = (s: CoveringState) =>
+    Boolean(config.holdWhileMoving) && s.active !== undefined && !s.active.rested;
+  if (
+    state.pending?.dispatch.kind === 'ready' &&
+    !state.inFlight &&
+    !(state.pending.intent.kind === 'move' && traveling(state))
+  ) {
     fail('a ready pending intent is waiting while inFlight is free');
+  }
+
+  // 21. Where moves are held, none is written while the covering travels, and only the device
+  // saying so, long enough after the command, makes a command that is still followed count as over.
+  if (traveling(state) && effects.some((e) => e.t === 'Write' && e.intent.kind === 'move')) {
+    fail('a move was written while the covering was moving');
+  }
+  if (state.active?.rested && !(before.active?.id === state.active.id && before.active.rested)) {
+    if (
+      event.t !== 'MotionReport' ||
+      !event.resting ||
+      event.now - state.active.acceptedAt < RECONCILE_INTERVAL_MS
+    ) {
+      fail('a covering was taken to be at rest without saying so');
+    }
   }
 
   if (event.t === 'PollSettled') {
@@ -1821,7 +2030,6 @@ function expectInvariants(
   );
   tokensHeld(state).forEach((token) => model.everSeenTokens.add(token));
   commands.forEach((c) => (model.lastIntent = Math.max(model.lastIntent, c.id)));
-  void config;
 }
 
 function replay(config: CoveringConfig, sequence: Abstract[], start: Abstract[]): void {
@@ -1868,7 +2076,11 @@ describe.each([
   ['without a debounce window', NO_DEBOUNCE],
   ['with a debounce window', DEBOUNCE],
   ['with a debounce window and a minimum gap', { debounceMs: 300, minGapMs: 5000 }],
-])('generated sequences %s', (_name, config) => {
+  [
+    'with moves held while moving',
+    { debounceMs: 300, partialDebounceMs: 900, minGapMs: 5000, holdWhileMoving: true },
+  ],
+] as [string, CoveringConfig][])('generated sequences %s', (_name, config) => {
   const core: Abstract[] = [
     'move30',
     'move70',
@@ -1879,6 +2091,7 @@ describe.each([
     'writeRefused',
     'reportDevice',
     'reportEcho',
+    'reportResting',
     'pollNear',
     'pollFar',
     'tickActive',

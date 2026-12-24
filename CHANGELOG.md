@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Springs RSZ1 shades no longer get stuck partway when the slider is dragged slowly. A shade that was given a new position while still moving could stop short and then ignore commands to open until it was closed. Slider positions now wait two seconds for the drag to finish, and a position requested while the shade is moving is sent once it stops. Fully open, fully closed and stop are as quick as before when the shade is at rest.
+
 ## [5.0.2] - 2026-10-31
 
 ### Fixed

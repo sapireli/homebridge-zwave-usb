@@ -59,7 +59,14 @@ export type Reported =
   | { kind: 'verified'; position: number; observedAt: number; via: Via };
 
 export type Intent =
-  | { id: number; requestId: number; kind: 'move'; target: number }
+  | {
+      id: number;
+      requestId: number;
+      kind: 'move';
+      target: number;
+      /** HomeKit was already answered, because the wait before writing is too long to keep it. */
+      acknowledged?: true;
+    }
   | { id: number; requestId: number; kind: 'stop' };
 
 export type Outcome = 'achieved' | 'not-achieved' | 'unconfirmed';
@@ -75,6 +82,8 @@ export type Active = Intent & {
   token: number;
   /** The write returned a final Supervision Success. */
   supervised: boolean;
+  /** The device's latest report since the command was accepted says its movement is over. */
+  rested?: boolean;
   /** Where the covering was last seen, and since when it has been there. */
   settling: {
     position?: number;
@@ -99,8 +108,8 @@ export interface CoveringState {
   pending?: Pending;
   /** Diagnostic only; not command state. */
   lastOutcome?: Outcome;
-  /** When the last write was issued or settled, for the minimum gap between moves. */
-  lastWriteAt?: number;
+  /** What the minimum gap runs from: the last write, or the covering coming to rest after it. */
+  gapFrom?: number;
   /** The only source of intent ids and tokens. Allocation takes the value, then increments. */
   nextId: number;
 }
@@ -109,11 +118,20 @@ export interface CoveringConfig {
   /** A move is held this long so that a drag of the slider becomes one command. Zero disables. */
   debounceMs: number;
   /**
+   * The same wait for a move short of either end, when it is longer. HomeKit is answered at once
+   * instead of after the write, because Apple Home was seen to send the next sample of a drag
+   * only after the previous one was answered: keeping it waiting would hold back the very sample
+   * being waited for.
+   */
+  partialDebounceMs?: number;
+  /**
    * The least time between the end of one write and the start of the next move. A move that would
    * go out sooner is held, newest wins, so a covering that mishandles commands in quick succession
    * never gets them. A stop is never held. Zero or unset disables.
    */
   minGapMs?: number;
+  /** Holds a move, newest wins, until the covering has stopped moving. A stop is never held. */
+  holdWhileMoving?: boolean;
 }
 
 /** What the transport said about a write. The adapter classifies the driver's status. */
@@ -134,6 +152,7 @@ export type Event =
       source?: 'driver' | 'node';
       now: number;
     }
+  | { t: 'MotionReport'; resting: boolean; now: number }
   | ({ t: 'PollSettled'; token: number; now: number } & (
       | { outcome: 'answered'; position: number }
       | { outcome: 'unanswered' | 'unavailable' }
@@ -141,7 +160,8 @@ export type Event =
   | { t: 'ReconcileTick'; token: number; now: number }
   | { t: 'Teardown' };
 
-export type RequestSettlement = 'accepted' | 'superseded' | { refused: string };
+/** `held` answers HomeKit before the write, so what becomes of the write is only logged. */
+export type RequestSettlement = 'accepted' | 'superseded' | 'held' | { refused: string };
 
 export type Effect =
   | { t: 'Write'; intent: Intent }
@@ -251,6 +271,11 @@ export function reduce(config: CoveringConfig, previous: CoveringState, event: E
         return unchanged(previous);
       }
       break;
+    case 'MotionReport':
+      if (!run.motionReport(event)) {
+        return unchanged(previous);
+      }
+      break;
     case 'PollSettled':
       if (!run.pollSettled(event)) {
         return unchanged(previous);
@@ -286,7 +311,7 @@ function init(previous: CoveringState, event: Extract<Event, { t: 'Init' }>): St
 function teardown(previous: CoveringState): Step {
   const effects: Effect[] = [];
   for (const intent of [previous.pending?.intent, previous.inFlight]) {
-    if (intent) {
+    if (intent && !acknowledged(intent)) {
       effects.push({ t: 'SettleRequest', requestId: intent.requestId, outcome: 'superseded' });
     }
   }
@@ -327,18 +352,55 @@ class Run {
     this.state.probe = undefined;
   }
 
-  private settle(requestId: number, outcome: RequestSettlement): void {
-    this.effects.push({ t: 'SettleRequest', requestId, outcome });
+  /** Answers a request, unless it was already answered when its move was held. */
+  private settle(intent: Intent, outcome: RequestSettlement): void {
+    if (!acknowledged(intent)) {
+      this.effects.push({ t: 'SettleRequest', requestId: intent.requestId, outcome });
+    }
+  }
+
+  /** Answers a move that is about to wait longer than HomeKit should. */
+  private acknowledge(intent: Intent): Intent {
+    if (intent.kind !== 'move') {
+      return intent;
+    }
+    this.settle(intent, 'held');
+
+    return { ...intent, acknowledged: true };
+  }
+
+  /** Whether a move has to wait for the covering to stop. */
+  private blocked(intent: Intent): boolean {
+    const active = this.state.active;
+
+    return (
+      Boolean(this.config.holdWhileMoving) &&
+      intent.kind === 'move' &&
+      active !== undefined &&
+      !active.rested
+    );
   }
 
   private log(level: 'debug' | 'warn', message: string): void {
     this.effects.push({ t: 'Log', level, message });
   }
 
-  /** How much longer a move has to wait to keep the minimum gap after the last write. */
+  /** How long a move waits for a newer one to replace it. */
+  private debounce(intent: Intent): { delayMs: number; partial: boolean } {
+    const { debounceMs, partialDebounceMs = 0 } = this.config;
+    const partial =
+      intent.kind === 'move' &&
+      intent.target > 0 &&
+      intent.target < 100 &&
+      partialDebounceMs > debounceMs;
+
+    return { delayMs: partial ? partialDebounceMs : debounceMs, partial };
+  }
+
+  /** How much longer a move has to wait to keep the minimum gap. */
   private gapRemaining(intent: Intent): number {
     const gap = this.config.minGapMs ?? 0;
-    const last = this.state.lastWriteAt;
+    const last = this.state.gapFrom;
     if (intent.kind !== 'move' || gap <= 0 || last === undefined) {
       return 0;
     }
@@ -355,14 +417,24 @@ class Run {
 
   private write(intent: Intent): void {
     this.state.inFlight = intent;
-    this.state.lastWriteAt = this.now;
+    this.state.gapFrom = this.now;
     this.effects.push({ t: 'Write', intent });
   }
 
-  /** Starts the next write when the transport is free and the debounce and gap have expired. */
+  /**
+   * Starts the next write when the transport is free, the debounce and gap have expired and the
+   * covering is not moving. A move held for the covering needs no timer: the command it waits
+   * behind is still being followed, and whatever ends that drains again.
+   */
   private drain(): void {
     const pending = this.state.pending;
     if (pending?.dispatch.kind !== 'ready' || this.state.inFlight) {
+      return;
+    }
+    if (this.blocked(pending.intent)) {
+      this.log('debug', `holding ${describe(pending.intent)} until the covering stops`);
+      this.state.pending = { ...pending, intent: this.acknowledge(pending.intent) };
+
       return;
     }
 
@@ -379,25 +451,22 @@ class Run {
   submit(intent: Intent): void {
     const displaced = this.state.pending;
     if (displaced) {
-      this.settle(displaced.intent.requestId, 'superseded');
+      this.settle(displaced.intent, 'superseded');
       this.state.pending = undefined;
     }
 
     if (intent.kind === 'move') {
-      const delay = Math.max(this.config.debounceMs, this.gapRemaining(intent));
+      const { delayMs, partial } = this.debounce(intent);
+      const delay = Math.max(delayMs, this.gapRemaining(intent));
       if (delay > 0) {
-        this.hold(intent, delay);
+        this.hold(partial ? this.acknowledge(intent) : intent, delay);
 
         return;
       }
     }
 
-    if (this.state.inFlight) {
-      this.state.pending = { intent, dispatch: { kind: 'ready' } };
-      return;
-    }
-
-    this.write(intent);
+    this.state.pending = { intent, dispatch: { kind: 'ready' } };
+    this.drain();
   }
 
   dispatchTick(token: number): boolean {
@@ -418,17 +487,17 @@ class Run {
       return false;
     }
     this.state.inFlight = undefined;
-    this.state.lastWriteAt = event.now;
+    this.state.gapFrom = event.now;
 
     const { result, now } = event;
     if (result.kind === 'refused') {
       // The command never happened, so whatever was being followed still is, and keeps its token.
-      this.settle(intent.requestId, { refused: result.message });
+      this.settle(intent, { refused: result.message });
       this.drain();
       return true;
     }
 
-    this.settle(intent.requestId, 'accepted');
+    this.settle(intent, 'accepted');
 
     if (result.confirmation === 'supervised' && intent.kind === 'move') {
       // Supervision says the device executed the move, which justifies the target position.
@@ -501,6 +570,29 @@ class Run {
   }
 
   /**
+   * Takes the device's own word on whether its movement is over, which is what lets a held move
+   * go. A claim to be at rest right after a command was accepted may describe the time before the
+   * motor started, so it counts only once the first poll of the command is due.
+   */
+  motionReport(event: Extract<Event, { t: 'MotionReport' }>): boolean {
+    const active = this.state.active;
+    if (!this.config.holdWhileMoving || !active || Boolean(active.rested) === event.resting) {
+      return false;
+    }
+    if (event.resting && event.now - active.acceptedAt < RECONCILE_INTERVAL_MS) {
+      return false;
+    }
+
+    this.state.active = { ...active, rested: event.resting };
+    if (event.resting) {
+      this.state.gapFrom = event.now;
+      this.drain();
+    }
+
+    return true;
+  }
+
+  /**
    * A report of a different position says the covering moved, so the time it has been counted as
    * standing still no longer proves anything, whether or not the report can be trusted as a
    * position. A trusted one starts the clock again where the covering now is; an echo does not
@@ -541,7 +633,7 @@ class Run {
     this.verify(event.position, 'poll', event.now);
     const settling = nextSettling(active.settling, event.position, event.now);
     const followed = progressed({ ...active, settling }, event.position, event.now);
-    const outcome = evaluate(followed, event.position, event.now);
+    const outcome = evaluate(this.config, followed, event.position, event.now);
 
     if (outcome) {
       this.conclude(followed, outcome, event.now, event.position);
@@ -605,7 +697,16 @@ class Run {
           `it reports ${reported}`,
       );
     }
+
+    if (this.config.holdWhileMoving && !active.rested) {
+      this.state.gapFrom = now;
+    }
+    this.drain();
   }
+}
+
+function acknowledged(intent: Intent): boolean {
+  return intent.kind === 'move' && Boolean(intent.acknowledged);
 }
 
 /**
@@ -660,11 +761,22 @@ function stalled(active: Active, now: number): boolean {
   return active.settling.since !== undefined && now - active.settling.since >= STALL_WINDOW_MS;
 }
 
-/** The outcome a verified reading justifies, if it justifies one yet. */
-function evaluate(active: Active, position: number, now: number): Outcome | undefined {
+/**
+ * The outcome a verified reading justifies, if it justifies one yet. Being within a percent of the
+ * target is not being at rest, so where moves are held for a moving covering, arriving also takes
+ * the device saying it stopped or the covering standing still for the stall window.
+ */
+function evaluate(
+  config: CoveringConfig,
+  active: Active,
+  position: number,
+  now: number,
+): Outcome | undefined {
   if (active.kind === 'move') {
     if (Math.abs(position - active.target) <= POSITION_TOLERANCE) {
-      return 'achieved';
+      const stopped = !config.holdWhileMoving || active.rested || stalled(active, now);
+
+      return stopped ? 'achieved' : undefined;
     }
 
     return stalled(active, now) ? 'not-achieved' : undefined;
