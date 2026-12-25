@@ -46,6 +46,12 @@ export interface DeviceOverride {
    * the newest one wins. A stop is never held.
    */
   readonly holdPositionCommandsWhileMoving?: true;
+  /**
+   * The device can give up shortly after it starts moving and then refuse to go on in the same
+   * direction until it has been back to the end it started from. A move that ends short of its
+   * target within this many percent of that end is returned there and sent again, once.
+   */
+  readonly stallRecoveryRangePercent?: number;
 }
 
 export const DEVICE_OVERRIDES: readonly DeviceOverride[] = [
@@ -64,6 +70,8 @@ export const DEVICE_OVERRIDES: readonly DeviceOverride[] = [
     coalescePartialPositionCommandsMs: 2000,
     minPositionCommandGapMs: 1500,
     holdPositionCommandsWhileMoving: true,
+    /** The stalls seen near an end were 10 to 13 percent from it. */
+    stallRecoveryRangePercent: 20,
   },
 ];
 

@@ -270,6 +270,7 @@ export class WindowCoveringFeature extends BaseFeature {
       partialDebounceMs: override?.coalescePartialPositionCommandsMs ?? 0,
       minGapMs: override?.minPositionCommandGapMs ?? 0,
       holdWhileMoving: override?.holdPositionCommandsWhileMoving ?? false,
+      stallRecoveryRange: override?.stallRecoveryRangePercent ?? 0,
     };
   }
 

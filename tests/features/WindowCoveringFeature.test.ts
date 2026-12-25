@@ -852,6 +852,32 @@ describe('WindowCoveringFeature', () => {
       expect(node.setValue).toHaveBeenLastCalledWith(expect.anything(), 99);
     });
 
+    /**
+     * Logged from a real shade: one command to close from fully open. It stopped by itself at 90%,
+     * then refused 55% and 0% until it was sent back to 100%.
+     */
+    it('frees a shade that stalled just after it started, and finishes the move', async () => {
+      device.position = 100;
+      let stuck = true;
+      node.setValue.mockImplementation(async (_id: unknown, level: number) => {
+        stuck = stuck && level !== 99;
+        device.position = stuck ? 90 : level === 99 ? 100 : level;
+
+        return { status: UNSUPERVISED };
+      });
+      await start();
+
+      const closing = move(0);
+      await advance(600);
+      expect(await settlementOf(closing)).toEqual({ settled: true, value: undefined });
+      await advance(60000);
+
+      expect(node.setValue.mock.calls.map((call: unknown[]) => call[1])).toEqual([0, 99, 0]);
+      expect(warned(/returning the covering to 100% to clear the stall/)).toBe(true);
+      expect(current()).toBe(0);
+      expect(target()).toBe(0);
+    });
+
     it('sends a stop at once while a move is held, and drops the held move', async () => {
       node.getDefinedValueIDs = jest
         .fn()

@@ -94,13 +94,27 @@ Being within a percent of the target is not being at rest, so for these devices 
 unchanged position for `STALL_WINDOW_MS`. A device that never reports a duration therefore still releases a held move: when it
 has stood still for the stall window, or when following ends `unconfirmed`.
 
+## Recovering from a stall
+
+With `stallRecoveryRangePercent`, a move judged `not-achieved` is recovered once. The covering is sent back to the end behind
+it (100% if it was going down, 0% if it was going up) and, when that is `achieved`, to the position HomeKit asked for again.
+HomeKit is shown the position it asked for throughout.
+
+A recovery starts only when the covering:
+
+- stands more than `POSITION_TOLERANCE` and at most that many percent from the end behind it, so the way back is short;
+- has not been closer to its target than it is now, which would mean something else moved it.
+
+Any newer command replaces the recovery. It ends without a second try if the way back is refused or not `achieved`, and a second
+try that stalls is left where it is, so a blocked covering is not driven back and forth.
+
 ## What HomeKit is shown
 
 A pure function of state, evaluated in order:
 
 1. `reported` unknown: nothing published; reads fail.
 2. The newest command (pending, then in flight, then active) is a stop: target is the reported position, state STOPPED.
-3. It is a move: target is the move's target, state is the direction from the reported position, with a two percent
+3. It is a move: target is the move's target (during a recovery, the position HomeKit asked for), state is the direction from the reported position, with a two percent
    tolerance except at 0 and 100.
 4. Otherwise: target is the reported position, state STOPPED.
 
@@ -122,6 +136,7 @@ answered poll makes `reported` verified and ends the probe.
 | `coalescePartialPositionCommandsMs` | the same for a move to neither 0 nor 100, when longer; HomeKit is answered at once | 2000 |
 | `minPositionCommandGapMs` | least time between the end of one write and the start of the next move; newest wins; a stop is never held | 1500 |
 | `holdPositionCommandsWhileMoving` | a move waits until the covering has stopped; newest wins; a stop is never held | yes |
+| `stallRecoveryRangePercent` | how far from the end behind it a stalled covering may stand and still be recovered | 20 |
 
 Two RSZ1 shades were seen to ignore, stop short of or pause on a command that arrived right behind another. A slider drag
 reaches the plugin as a series of writes whose spacing depends on the HomeKit client (a few hundred milliseconds to 1.7
@@ -132,6 +147,10 @@ moving, 100%. It took the new target, stopped by itself at 11%, and then ignored
 Hence the longer wait for a partial position, which only a slider asks for, and the hold for whatever still arrives while the
 shade travels. In the same log the second sample reached the plugin only after the first had been answered, which is why a
 partial position is answered at once: otherwise the wait would delay the sample it is waiting for.
+
+These shades can also give up on a single command. One sent from fully open to 0% stopped by itself at 90%, acknowledged 55% and
+then 0% seven minutes later without moving, and moved at once when sent to 100%. Another, found standing at 13%, refused to open until
+it was sent to 0%, and then opened. What makes them give up is not known, so the plugin clears the stall instead of preventing it.
 
 Devices without these settings get none of this.
 
@@ -158,6 +177,7 @@ Devices without these settings get none of this.
 | `RECONCILE_CEILING_MS` | 600000 | the longest any command is followed, however much progress it makes |
 | `PROBE_WINDOW_MS`, `PROBE_RETRY_MS` | 30000, 5000 | initial values |
 | poll timeout (adapter) | 10000 | the controller only re-arms from a settled poll |
+| RSZ1 stall recovery range | 20 | the stalls known to clear this way were 10 to 13 percent from the end |
 | RSZ1 debounce, partial debounce, gap | 600, 2000, 1500 | see above; 2000 is chosen from one logged drag, whose samples were at most 1.7 s apart |
 
 ## Invariants the tests assert
@@ -189,9 +209,12 @@ duplicates and results for writes no longer in flight mixed in, and check after 
 20. a followed command's deadline never moves earlier or past the ceiling, a stop's never moves, and a move's moves out only for
     an observation closer to its target than the starting position and every earlier observation (tracked independently);
 21. where moves are held, none is written while the covering travels, and only a device report at least two seconds after the
-    command makes a command that is still followed count as over.
+    command makes a command that is still followed count as over;
+22. a request gets at most one recovery: one move to an end after a `not-achieved` verdict, then one to the position asked for
+    after an `achieved` one.
 
-A focused exhaustive test covers invariant 19 across interleavings of poll cycles, device reports and echoes.
+A focused exhaustive test covers invariant 19 across interleavings of poll cycles, device reports and echoes, and seeded
+sequences that begin with a stall cover invariant 22.
 
 ## Running the tests
 
@@ -221,4 +244,8 @@ are time-sensitive under load). Every mutation should be reported as CAUGHT.
   the Home app itself. (The shade's own remote can stop it, but that does not go through the plugin.)
 - A move is held only behind a command the plugin sent and is still following. One that arrives while the shade is moving
   because of its own button or remote, or just after a restart, is written at once.
+- A stall is recognized only after `STALL_WINDOW_MS`, so a stuck shade waits about ten seconds before it is sent back.
+- Someone who stops a shade with its own button or remote within the recovery range looks the same as a stall, so the shade goes
+  back and tries once more. Stalls further from the end are only logged, because the way back would be long and none is known to
+  have been cleared that way.
 - A covering that is still moving at the 60 second limit, or that never answers, ends `unconfirmed`; the plugin does not guess.

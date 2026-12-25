@@ -66,8 +66,12 @@ export type Intent =
       target: number;
       /** HomeKit was already answered, because the wait before writing is too long to keep it. */
       acknowledged?: true;
+      /** Set on the two moves that clear a stall; `goal` is the position HomeKit asked for. */
+      recovery?: { step: 'return' | 'retry'; goal: number };
     }
   | { id: number; requestId: number; kind: 'stop' };
+
+type Move = Extract<Intent, { kind: 'move' }>;
 
 export type Outcome = 'achieved' | 'not-achieved' | 'unconfirmed';
 
@@ -132,6 +136,12 @@ export interface CoveringConfig {
   minGapMs?: number;
   /** Holds a move, newest wins, until the covering has stopped moving. A stop is never held. */
   holdWhileMoving?: boolean;
+  /**
+   * Clears a stall, once per command: a move that ends short of its target no further than this
+   * many percent from the end behind it goes back to that end and is then sent again. Zero or
+   * unset disables.
+   */
+  stallRecoveryRange?: number;
 }
 
 /** What the transport said about a write. The adapter classifies the driver's status. */
@@ -209,7 +219,10 @@ export function project(state: CoveringState): Projection | undefined {
     return { current: position, target: position, motion: 'stopped' };
   }
   if (live?.kind === 'move') {
-    return { current: position, target: live.target, motion: direction(position, live.target) };
+    // Going back to clear a stall is a detour, not a new target.
+    const target = live.recovery?.goal ?? live.target;
+
+    return { current: position, target, motion: direction(position, target) };
   }
 
   return { current: position, target: position, motion: 'stopped' };
@@ -505,6 +518,7 @@ class Run {
       this.state.active = undefined;
       this.state.lastOutcome = 'achieved';
       this.log('debug', `${describe(intent)} was confirmed by Supervision`);
+      this.recover(intent, 'achieved', intent.target);
       this.drain();
       return true;
     }
@@ -701,8 +715,75 @@ class Run {
     if (this.config.holdWhileMoving && !active.rested) {
       this.state.gapFrom = now;
     }
+    if (active.kind === 'move') {
+      this.recover(active, outcome, reportedPosition, active.closest);
+    }
     this.drain();
   }
+
+  /**
+   * Queues the next move of a stall recovery, if a move that has just ended calls for one. A
+   * command that is already waiting or on its way replaces the recovery, and the retry is not
+   * recovered again, so a covering that really is blocked is not sent back and forth.
+   */
+  private recover(ended: Move, outcome: Outcome, position?: number, closest?: number): void {
+    if (this.state.pending || this.state.inFlight) {
+      return;
+    }
+
+    if (ended.recovery) {
+      if (ended.recovery.step === 'return' && outcome === 'achieved') {
+        const { goal } = ended.recovery;
+        this.queueRecovery(ended, goal, { step: 'retry', goal });
+      }
+      return;
+    }
+
+    const end =
+      outcome === 'not-achieved' && position !== undefined
+        ? endBehind(ended.target, position, this.config.stallRecoveryRange ?? 0, closest)
+        : undefined;
+    if (end !== undefined) {
+      this.log(
+        'warn',
+        `returning the covering to ${end}% to clear the stall, then trying ` +
+          `${describe(ended)} once more`,
+      );
+      this.queueRecovery(ended, end, { step: 'return', goal: ended.target });
+    }
+  }
+
+  /** The request behind a recovery was answered long ago, so its moves have nobody to answer. */
+  private queueRecovery(ended: Move, target: number, recovery: Move['recovery']): void {
+    const intent: Move = {
+      id: this.allocate(),
+      requestId: ended.requestId,
+      kind: 'move',
+      target,
+      acknowledged: true,
+      recovery,
+    };
+    this.state.pending = { intent, dispatch: { kind: 'ready' } };
+  }
+}
+
+/**
+ * The end a stalled covering has to go back to, or undefined when it does not look stalled near
+ * one. A covering already at that end has nowhere to go back to, and one that has been closer to
+ * its target than it is now was moved by something else, such as its own remote.
+ */
+function endBehind(
+  target: number,
+  position: number,
+  range: number,
+  closest: number | undefined,
+): number | undefined {
+  const end = target < position ? 100 : 0;
+  const fromEnd = Math.abs(end - position);
+  const movedAway =
+    closest !== undefined && Math.abs(position - target) > closest + POSITION_TOLERANCE;
+
+  return fromEnd > POSITION_TOLERANCE && fromEnd <= range && !movedAway ? end : undefined;
 }
 
 function acknowledged(intent: Intent): boolean {

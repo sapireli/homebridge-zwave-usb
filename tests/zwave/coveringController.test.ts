@@ -693,6 +693,171 @@ describe('holding a move while the covering travels', () => {
   });
 });
 
+describe('recovering from a stall near where the move started', () => {
+  const RECOVER: CoveringConfig = { ...HOLD, stallRecoveryRange: 20 };
+
+  /** Accepts the write in flight and lets the covering be found standing at one position. */
+  function endAt(h: Harness, position: number, forMs = STALL_WINDOW_MS): Effect[] {
+    h.settleWrite('unsupervised');
+    const { token } = h.state.active!;
+    h.at(RECONCILE_INTERVAL_MS).motion(true);
+    h.answerPoll(token, position);
+    if (h.state.active?.token !== token) {
+      return h.effects;
+    }
+
+    return h.at(forMs).answerPoll(token, position);
+  }
+
+  function stalled(from: number, target: number, position: number, config = RECOVER): Harness {
+    const h = new Harness(config).init().verified(from);
+    h.move(target);
+    endAt(h, position);
+
+    return h;
+  }
+
+  it.each([
+    ['closing', 100, 0, 90, 100],
+    ['opening', 0, 100, 11, 0],
+    ['refusing a partial position outright', 90, 55, 90, 100],
+  ])('goes back to the end behind a shade %s, then tries again', (_n, from, target, at, end) => {
+    const h = stalled(from, target, at);
+
+    expect(h.state.lastOutcome).toBe('not-achieved');
+    expect(h.state.inFlight).toMatchObject({ target: end });
+    expect(settlements(h.effects)).toEqual([]);
+    expect(h.effects.filter((e) => e.t === 'Log' && e.level === 'warn')).toHaveLength(2);
+
+    endAt(h, end);
+    expect(h.state.inFlight).toMatchObject({ target });
+    endAt(h, target);
+
+    expect(h.state.lastOutcome).toBe('achieved');
+    expect(liveIntent(h.state)).toBeUndefined();
+  });
+
+  it('shows HomeKit the position it asked for throughout', () => {
+    const h = stalled(100, 0, 90);
+    expect(project(h.state)).toEqual({ current: 90, target: 0, motion: 'decreasing' });
+    h.settleWrite('unsupervised');
+    h.verified(95);
+    expect(project(h.state)).toEqual({ current: 95, target: 0, motion: 'decreasing' });
+  });
+
+  it('gives up when the second try stalls too', () => {
+    const h = stalled(100, 0, 90);
+    endAt(h, 100);
+    endAt(h, 90);
+
+    expect(h.state.lastOutcome).toBe('not-achieved');
+    expect(liveIntent(h.state)).toBeUndefined();
+    expect(project(h.state)).toMatchObject({ current: 90, target: 90 });
+  });
+
+  it('does not try again when the covering does not get back to the end', () => {
+    const h = stalled(100, 0, 90);
+    endAt(h, 90);
+
+    expect(liveIntent(h.state)).toBeUndefined();
+  });
+
+  it('gives up when the way back cannot be sent', () => {
+    const h = stalled(100, 0, 90);
+    h.settleWrite('refused');
+
+    expect(settlements(h.effects)).toEqual([]);
+    expect(liveIntent(h.state)).toBeUndefined();
+  });
+
+  it.each([
+    ['is at the edge of the range', 80, true],
+    ['is just past it', 79, false],
+    ['is in the middle', 55, false],
+    ['never left the end', 100, false],
+    ['is within tolerance of the end', 99, false],
+  ])('looks only near the end: a covering that %s', (_name, at, recovers) => {
+    expect(Boolean(stalled(100, 0, at).state.inFlight)).toBe(recovers);
+  });
+
+  it('leaves a covering alone that something else moved away from its target', () => {
+    const h = new Harness(RECOVER).init().verified(100);
+    h.move(0);
+    h.settleWrite('unsupervised');
+    const { token } = h.state.active!;
+    h.at(5_000).answerPoll(token, 60);
+    h.at(5_000).answerPoll(token, 85);
+    h.at(STALL_WINDOW_MS).answerPoll(token, 85);
+
+    expect(h.state.lastOutcome).toBe('not-achieved');
+    expect(liveIntent(h.state)).toBeUndefined();
+  });
+
+  it('gives way to a move that was waiting behind the stalled one', () => {
+    const h = new Harness(RECOVER).init().verified(100);
+    h.move(0);
+    h.settleWrite('unsupervised');
+    const { token } = h.state.active!;
+    h.move(30);
+    h.at(2_000).answerPoll(token, 90);
+    h.at(STALL_WINDOW_MS).answerPoll(token, 90);
+
+    expect(h.state.inFlight).toMatchObject({ target: 30 });
+    expect(h.state.inFlight).not.toHaveProperty('recovery');
+  });
+
+  it('is dropped for a stop, and for a newer move once the covering is at rest', () => {
+    const stopped = stalled(100, 0, 90);
+    stopped.settleWrite('unsupervised');
+    stopped.stop();
+    endAt(stopped, 95);
+    expect(liveIntent(stopped.state)).toBeUndefined();
+
+    const moved = stalled(100, 0, 90);
+    moved.settleWrite('unsupervised');
+    moved.move(40);
+    expect(moved.state.inFlight).toBeUndefined();
+    moved.at(RECONCILE_INTERVAL_MS).motion(true);
+    expect(moved.state.inFlight).toMatchObject({ target: 40 });
+    expect(moved.state.inFlight).not.toHaveProperty('recovery');
+  });
+
+  it('keeps the minimum gap', () => {
+    const h = new Harness({ ...RECOVER, holdWhileMoving: false, minGapMs: 60_000 });
+    h.init().verified(100);
+    h.move(0);
+    endAt(h, 90);
+
+    expect(h.state.inFlight).toBeUndefined();
+    expect(h.state.pending).toMatchObject({ intent: { target: 100 } });
+    expect(kinds(h.effects)).toContain('ArmDispatchTimer');
+  });
+
+  it('carries on when Supervision confirms the way back', () => {
+    const h = stalled(100, 0, 90);
+    h.settleWrite('supervised');
+
+    expect(h.state.inFlight).toMatchObject({ target: 0, recovery: { step: 'retry' } });
+  });
+
+  it('does nothing for a covering that does not ask for it', () => {
+    expect(liveIntent(stalled(100, 0, 90, HOLD).state)).toBeUndefined();
+  });
+
+  it.each([
+    ['without an answer', (h: Harness, token: number) => h.tick(token)],
+    ['on one late answer', (h: Harness, token: number) => h.answerPoll(token, 90)],
+  ])('does nothing for a command that ends unconfirmed %s', (_name, end) => {
+    const h = new Harness(RECOVER).init().verified(90);
+    h.move(0);
+    h.settleWrite('unsupervised');
+    end(h.at(RECONCILE_MAX_MS), h.state.active!.token);
+
+    expect(h.state.lastOutcome).toBe('unconfirmed');
+    expect(liveIntent(h.state)).toBeUndefined();
+  });
+});
+
 describe('write results', () => {
   it('ignores a result for a write that is not the one in flight', () => {
     const h = new Harness(NO_DEBOUNCE).init().verified(0);
@@ -1421,6 +1586,9 @@ interface Model {
   best?: number;
   everSeenTokens: Set<number>;
   lastIntent: number;
+  /** What HomeKit asked for under each request, and the recovery moves written for it. */
+  asked: Map<number, number>;
+  recoveries: Map<number, string[]>;
   tornDown: boolean;
   farToggle: number;
   initCount: number;
@@ -1437,6 +1605,8 @@ function newModel(): Model {
     bound: new Map(),
     everSeenTokens: new Set(),
     lastIntent: 0,
+    asked: new Map(),
+    recoveries: new Map(),
     tornDown: false,
     farToggle: 0,
     initCount: 0,
@@ -1673,11 +1843,12 @@ function expectedProjection(state: CoveringState) {
   if (!live || live.kind === 'stop') {
     return { current: position, target: position, motion: 'stopped' };
   }
-  const gap = live.target - position;
-  const slack = live.target === 0 || live.target === 100 ? 0 : 2;
+  const shown = live.recovery ? live.recovery.goal : live.target;
+  const gap = shown - position;
+  const slack = shown === 0 || shown === 100 ? 0 : 2;
   const motion = Math.abs(gap) <= slack ? 'stopped' : gap > 0 ? 'increasing' : 'decreasing';
 
-  return { current: position, target: live.target, motion };
+  return { current: position, target: shown, motion };
 }
 
 function expectInvariants(
@@ -1935,6 +2106,30 @@ function expectInvariants(
     }
   }
 
+  // 22. A stall is recovered at most once per request: one move back to an end after the covering
+  // was judged stuck, then one to the position asked for after it was judged to have arrived.
+  if (event.t === 'HomeKitMove') {
+    model.asked.set(event.requestId, event.target);
+  }
+  for (const effect of effects) {
+    if (effect.t !== 'Write' || effect.intent.kind !== 'move' || !effect.intent.recovery) {
+      continue;
+    }
+    const { requestId, target, recovery } = effect.intent;
+    const steps = [...(model.recoveries.get(requestId) ?? []), recovery.step];
+    model.recoveries.set(requestId, steps);
+    const back = recovery.step === 'return';
+    if (
+      !config.stallRecoveryRange ||
+      !['return', 'return,retry'].includes(steps.join()) ||
+      recovery.goal !== model.asked.get(requestId) ||
+      (back ? target !== 0 && target !== 100 : target !== recovery.goal) ||
+      state.lastOutcome !== (back ? 'not-achieved' : 'achieved')
+    ) {
+      fail(`a recovery move was written out of turn: ${steps}`);
+    }
+  }
+
   if (event.t === 'PollSettled') {
     model.polls.delete(event.token);
   }
@@ -2032,7 +2227,7 @@ function expectInvariants(
   commands.forEach((c) => (model.lastIntent = Math.max(model.lastIntent, c.id)));
 }
 
-function replay(config: CoveringConfig, sequence: Abstract[], start: Abstract[]): void {
+function replay(config: CoveringConfig, sequence: Abstract[], start: Abstract[]): Model {
   const model = newModel();
   let state = initialState();
   const trail: string[] = [];
@@ -2056,6 +2251,8 @@ function replay(config: CoveringConfig, sequence: Abstract[], start: Abstract[])
     state = step.state;
     model.now += 2_100;
   }
+
+  return model;
 }
 
 /** A tiny deterministic generator, so a failing sequence is reproducible from its seed. */
@@ -2078,7 +2275,13 @@ describe.each([
   ['with a debounce window and a minimum gap', { debounceMs: 300, minGapMs: 5000 }],
   [
     'with moves held while moving',
-    { debounceMs: 300, partialDebounceMs: 900, minGapMs: 5000, holdWhileMoving: true },
+    {
+      debounceMs: 300,
+      partialDebounceMs: 900,
+      minGapMs: 5000,
+      holdWhileMoving: true,
+      stallRecoveryRange: 45,
+    },
   ],
 ] as [string, CoveringConfig][])('generated sequences %s', (_name, config) => {
   const core: Abstract[] = [
@@ -2180,5 +2383,65 @@ describe.each([
       }
     };
     visit([]);
+  });
+});
+
+/** Sequences that start from a stall, since the broad generator almost never produces one. */
+describe('stall recovery interleavings', () => {
+  const start: Abstract[] = [
+    'init',
+    'move70',
+    'writeWorking',
+    'cycle',
+    'cycle',
+    'cycle',
+    'cycle',
+    'tickDispatch',
+  ];
+  const alphabet: Abstract[] = [
+    'writeWorking',
+    'writeWorking',
+    'cycle',
+    'cycle',
+    'tickActive',
+    'pollNear',
+    'pollNear',
+    'reportResting',
+    'reportMoving',
+    'reportEcho',
+    'reportOther',
+    'tickDispatch',
+    'writeRefused',
+    'writeSupervised',
+    'move30',
+    'stop',
+    'late',
+  ];
+
+  it.each([
+    ['written at once', { debounceMs: 0, stallRecoveryRange: 45 }],
+    [
+      'held while moving, with a gap',
+      { debounceMs: 0, minGapMs: 2000, holdWhileMoving: true, stallRecoveryRange: 45 },
+    ],
+  ] as [string, CoveringConfig][])('keeps every invariant with moves %s', (_name, config) => {
+    let retried = 0;
+    for (let seed = 1; seed <= 4000; seed += 1) {
+      const next = mulberry32(seed);
+      const sequence = Array.from(
+        { length: 5 + Math.floor(next() * 40) },
+        () => alphabet[Math.floor(next() * alphabet.length)],
+      );
+      let model: Model;
+      try {
+        model = replay(config, sequence, start);
+      } catch (error) {
+        throw new Error(`seed ${seed}: ${(error as Error).message}`);
+      }
+      expect(model.recoveries.size).toBeGreaterThan(0);
+      retried += [...model.recoveries.values()].filter((steps) => steps.length === 2).length;
+    }
+    // Without this the run would prove nothing about the second try.
+    expect(retried).toBeGreaterThan(100);
   });
 });

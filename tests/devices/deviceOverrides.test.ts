@@ -20,6 +20,7 @@ describe('deviceOverrides', () => {
       coalescePartialPositionCommandsMs: 2000,
       minPositionCommandGapMs: 1500,
       holdPositionCommandsWhileMoving: true,
+      stallRecoveryRangePercent: 20,
     });
   });
 
