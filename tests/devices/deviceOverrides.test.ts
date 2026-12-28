@@ -15,6 +15,13 @@ describe('deviceOverrides', () => {
 
     expect(override?.label).toContain('RSZ1');
     expect(override?.multilevelSwitchDrivesCovering).toBe(true);
+    expect(override).toMatchObject({
+      coalescePositionCommandsMs: 600,
+      coalescePartialPositionCommandsMs: 2000,
+      minPositionCommandGapMs: 1500,
+      holdPositionCommandsWhileMoving: true,
+      stallRecoveryRangePercent: 20,
+    });
   });
 
   it('does not match a device that shares only part of the fingerprint', () => {

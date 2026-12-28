@@ -16,6 +16,7 @@ import {
   Effect,
   Event,
   Intent,
+  RequestSettlement,
   WriteResult,
   initialState,
   project,
@@ -134,9 +135,27 @@ export class WindowCoveringFeature extends BaseFeature {
         source: args.source,
         now: Date.now(),
       });
+    } else if (args?.property === 'duration' && args.source !== 'driver') {
+      this.reportMotion(args.newValue);
     } else {
       this.publish();
     }
+  }
+
+  /**
+   * The remaining duration a device reports with its position is how it says whether it is still
+   * moving: zero seconds once it has stopped, unknown or a time while it has not.
+   */
+  private reportMotion(duration: unknown): void {
+    const { value, unit } = (duration ?? {}) as { value?: unknown; unit?: unknown };
+    if (typeof unit !== 'string') {
+      return;
+    }
+    this.dispatch({
+      t: 'MotionReport',
+      resting: unit === 'seconds' && value === 0,
+      now: Date.now(),
+    });
   }
 
   /**
@@ -248,7 +267,10 @@ export class WindowCoveringFeature extends BaseFeature {
 
     return {
       debounceMs: override?.coalescePositionCommandsMs ?? 0,
+      partialDebounceMs: override?.coalescePartialPositionCommandsMs ?? 0,
       minGapMs: override?.minPositionCommandGapMs ?? 0,
+      holdWhileMoving: override?.holdPositionCommandsWhileMoving ?? false,
+      stallRecoveryRange: override?.stallRecoveryRangePercent ?? 0,
     };
   }
 
@@ -326,10 +348,7 @@ export class WindowCoveringFeature extends BaseFeature {
     this.timers.add(timer);
   }
 
-  private settle(
-    requestId: number,
-    outcome: 'accepted' | 'superseded' | { refused: string },
-  ): void {
+  private settle(requestId: number, outcome: RequestSettlement): void {
     const waiter = this.waiters.get(requestId);
     this.waiters.delete(requestId);
     if (!waiter) {
@@ -338,7 +357,8 @@ export class WindowCoveringFeature extends BaseFeature {
     if (typeof outcome === 'object') {
       waiter.reject(new this.platform.api.hap.HapStatusError(HAP_COMMUNICATION_FAILURE));
     } else {
-      // A superseded request was replaced by something newer, which is not a failure.
+      // A superseded request was replaced by something newer, which is not a failure, and a held
+      // one is answered before its write.
       waiter.resolve();
     }
   }

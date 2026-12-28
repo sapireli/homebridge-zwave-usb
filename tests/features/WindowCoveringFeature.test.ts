@@ -99,6 +99,15 @@ describe('WindowCoveringFeature', () => {
       ...extra,
     } as any);
 
+  /** What the device says about its movement: zero seconds left, or unknown while it travels. */
+  const reportDuration = (value: number, unit: string) =>
+    feature.update({
+      commandClass: MULTILEVEL_SWITCH,
+      property: 'duration',
+      endpoint: 0,
+      newValue: { value, unit },
+    } as any);
+
   /**
    * Builds the feature and lets its startup probe finish. Everything a test wants true of the
    * node at startup is configured before this is called.
@@ -675,7 +684,7 @@ describe('WindowCoveringFeature', () => {
       await advance(300);
       const third = move(40);
 
-      await advance(700);
+      await advance(2000);
       await Promise.all([first, second, third]);
 
       expect(node.setValue).toHaveBeenCalledTimes(1);
@@ -705,12 +714,14 @@ describe('WindowCoveringFeature', () => {
       await start();
 
       const first = move(60);
-      await advance(700);
+      await advance(2000);
       await first;
+      device.position = 60;
+      await advance(2000);
+      reportDuration(0, 'seconds');
 
       const second = move(20);
-      // The shade is given 1.5 s after the last write before it is sent another.
-      await advance(2500);
+      await advance(2000);
       await second;
 
       expect(node.setValue).toHaveBeenCalledTimes(2);
@@ -737,7 +748,7 @@ describe('WindowCoveringFeature', () => {
 
       const first = move(60);
       const second = move(40);
-      await advance(700);
+      await advance(2000);
       await Promise.all([first, second]);
 
       expectLogged(/HomeKit requested 60%/);
@@ -748,8 +759,8 @@ describe('WindowCoveringFeature', () => {
       node.setValue.mockRejectedValue(new Error('transmit failed'));
       await start();
 
-      const first = move(60);
-      const second = move(40);
+      const first = move(100);
+      const second = move(0);
       const secondSettled = expect(second).rejects.toBeInstanceOf(platform.api.hap.HapStatusError);
 
       await advance(700);
@@ -770,31 +781,147 @@ describe('WindowCoveringFeature', () => {
       await expect(hold()).rejects.toBeInstanceOf(platform.api.hap.HapStatusError);
     });
 
-    it('holds a second move until 1.5 s after the first write finished', async () => {
+    it('gives the shade 1.5 s after it stops before sending it another move', async () => {
       await start();
-      void move(60);
-      await advance(700);
+      void move(100);
+      await advance(600);
       expect(node.setValue).toHaveBeenCalledTimes(1);
 
-      void move(20);
-      await advance(1000);
+      await advance(2500);
+      reportDuration(0, 'seconds');
+      void move(0);
+      await advance(1400);
       expect(node.setValue).toHaveBeenCalledTimes(1);
 
-      await advance(1500);
+      await advance(100);
       expect(node.setValue).toHaveBeenCalledTimes(2);
-      expect(node.setValue).toHaveBeenLastCalledWith(expect.anything(), 20);
+      expect(node.setValue).toHaveBeenLastCalledWith(expect.anything(), 0);
+    });
+
+    /**
+     * A drag logged from a real shade: 5%, then 100% between 1.2 and 1.7 s later. Sent as two
+     * commands two seconds apart, the shade abandoned the move at 11% and refused to open.
+     * Apple Home sends a sample only once the previous one is answered, so the test does too.
+     */
+    it('sends the drag that left a shade stuck as a single command', async () => {
+      await start();
+
+      expect(await settlementOf(move(5))).toEqual({ settled: true, value: undefined });
+      await advance(1700);
+      expect(node.setValue).not.toHaveBeenCalled();
+      void move(100);
+      await advance(10000);
+
+      expect(node.setValue).toHaveBeenCalledTimes(1);
+      expect(node.setValue).toHaveBeenCalledWith(expect.anything(), 99);
+    });
+
+    it('keeps the tile quick: fully open and fully closed wait only 600 ms', async () => {
+      await start();
+      void move(0);
+
+      await advance(600);
+
+      expect(node.setValue).toHaveBeenCalledWith(expect.anything(), 0);
+    });
+
+    it('holds a move requested while the shade travels until the shade says it stopped', async () => {
+      device.position = 0;
+      await start();
+      void move(30);
+      await advance(2000);
+      expect(node.setValue).toHaveBeenCalledTimes(1);
+
+      // The position keeps changing and the device keeps reporting an unknown duration.
+      device.position = 10;
+      const late = move(100);
+      await advance(2500);
+      device.position = 20;
+      reportDuration(0, 'unknown');
+      await advance(2500);
+      expect(node.setValue).toHaveBeenCalledTimes(1);
+      expect(await settlementOf(late)).toEqual({ settled: true, value: undefined });
+      expect(target()).toBe(100);
+      expectLogged(/holding 100% until the covering stops/);
+
+      device.position = 30;
+      reportDuration(0, 'seconds');
+      await advance(1500);
+
+      expect(node.setValue).toHaveBeenCalledTimes(2);
+      expect(node.setValue).toHaveBeenLastCalledWith(expect.anything(), 99);
+    });
+
+    /**
+     * Logged from a real shade: one command to close from fully open. It stopped by itself at 90%,
+     * then refused 55% and 0% until it was sent back to 100%.
+     */
+    it('frees a shade that stalled just after it started, and finishes the move', async () => {
+      device.position = 100;
+      let stuck = true;
+      node.setValue.mockImplementation(async (_id: unknown, level: number) => {
+        stuck = stuck && level !== 99;
+        device.position = stuck ? 90 : level === 99 ? 100 : level;
+
+        return { status: UNSUPERVISED };
+      });
+      await start();
+
+      const closing = move(0);
+      await advance(600);
+      expect(await settlementOf(closing)).toEqual({ settled: true, value: undefined });
+      await advance(60000);
+
+      expect(node.setValue.mock.calls.map((call: unknown[]) => call[1])).toEqual([0, 99, 0]);
+      expect(warned(/returning the covering to 100% to clear the stall/)).toBe(true);
+      expect(current()).toBe(0);
+      expect(target()).toBe(0);
+    });
+
+    it('sends a stop at once while a move is held, and drops the held move', async () => {
+      node.getDefinedValueIDs = jest
+        .fn()
+        .mockReturnValue([{ endpoint: 0, commandClass: MULTILEVEL_SWITCH, property: 'Up' }]);
+      device.position = 0;
+      await start();
+      void move(100);
+      await advance(600);
+      void move(0);
+      await advance(1500);
+
+      await hold();
+      expect(node.setValue).toHaveBeenLastCalledWith(
+        expect.objectContaining({ property: 'Up' }),
+        false,
+      );
+
+      await advance(30000);
+      expect(node.setValue).toHaveBeenCalledTimes(2);
+    });
+
+    it('puts the target back when a move HomeKit was already answered for is refused', async () => {
+      node.setValue.mockResolvedValue({ status: FAIL, message: 'no ack' });
+      device.position = 70;
+      await start();
+
+      await move(20);
+      expect(target()).toBe(20);
+      await advance(2000);
+
+      expect(target()).toBe(70);
+      expect(platform.log.error).toHaveBeenCalledWith(expect.stringContaining('Set rejected'));
     });
 
     it('sends a slider drag as one command when its samples arrive close together', async () => {
       await start();
 
-      // Samples inside the 600 ms window replace each other; only the last is transmitted.
+      // Samples inside the window replace each other; only the last is transmitted.
       void move(10);
       await advance(150);
       void move(40);
       await advance(150);
       void move(66);
-      await advance(1000);
+      await advance(2000);
 
       expect(node.setValue).toHaveBeenCalledTimes(1);
       expect(node.setValue).toHaveBeenCalledWith(expect.anything(), 66);
@@ -1052,10 +1179,13 @@ describe('WindowCoveringFeature', () => {
       Object.assign(node, RSZ1);
       await start();
       await hold();
+      // This shade is sent nothing until it has come to rest after the stop.
       await advance(6000);
+      reportDuration(0, 'seconds');
+      await advance(1500);
 
       node.setValue.mockResolvedValue({ status: FAIL, message: 'no ack' });
-      const burst = move(80);
+      const burst = move(100);
       const settled = expect(burst).rejects.toBeDefined();
       await advance(1000);
       await settled;
@@ -1796,7 +1926,7 @@ describe('WindowCoveringFeature', () => {
         Object.assign(node, RSZ1);
         await start();
 
-        const held = move(60);
+        const held = move(100);
         const settled = expect(held).rejects.toBeInstanceOf(platform.api.hap.HapStatusError);
         feature.updateNode(replacement(80), endpoint);
         await settled;
@@ -1888,7 +2018,7 @@ describe('WindowCoveringFeature', () => {
           const held = move(70);
 
           feature.updateNode(node, endpoint);
-          await advance(1000);
+          await advance(2000);
           await held;
 
           expect(node.setValue).toHaveBeenCalledTimes(1);
